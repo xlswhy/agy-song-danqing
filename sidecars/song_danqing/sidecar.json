@@ -1,0 +1,6 @@
+{
+  "name": "song_danqing",
+  "command": "node",
+  "args": ["server.mjs"],
+  "restart": "always"
+}

@@ -1,0 +1,13 @@
+{
+  "name": "agy-song-danqing",
+  "displayName": "宋韵丹青",
+  "version": "1.0.0",
+  "description": "Antigravity 宋代美学独立美化插件：山水/花鸟双意境动态挂件（墨竹、青瓦亭、立姿蓝鹊、水墨仙鹤/白鹭、竹叶花瓣、烟岚卧雾）、瘦金体题头与小篆朱文印、开机印章动画、全站宣纸素笺磨砂与护眼书卷衬线，内置双主题壁纸，零冲突独立运行。",
+  "author": "枫秀",
+  "sidecars": [
+    {
+      "name": "song_danqing",
+      "path": "sidecars/song_danqing"
+    }
+  ]
+}
