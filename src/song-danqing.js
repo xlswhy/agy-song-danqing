@@ -78,6 +78,7 @@
     let boxRect = null;
     let isDarkTheme = false;
     let popupBlocked = false;
+    let lastPopupCheck = 0;
     let lastSig = '';
     let onDocClick = null;
     let onVisChange = null;
@@ -657,6 +658,17 @@
       ctx.clearRect(0, 0, viewW, viewH);
       if (!boxRect) return;
 
+      if (ts - lastPopupCheck > 180) {
+        lastPopupCheck = ts;
+        const nextBlocked = checkPopupOverlap(boxRect);
+        if (nextBlocked !== popupBlocked) {
+          popupBlocked = nextBlocked;
+          updateThemeAndClasses();
+        }
+        syncMonitorOverlayTheme(isDarkTheme);
+        syncAuxBeautifyOverlays(isDarkTheme);
+      }
+
       drawCeladonMist();
       drawPetals(dt);
       if (!(styleMode === 'shanshui' && birdKind === 'none')) {
@@ -693,40 +705,75 @@
     // Detect if a confirmation / question / approval card sits immediately above the composer
     function checkPopupOverlap(rect) {
       if (!rect || rect.width < 120) return false;
+
+      // 1. Direct DOM check on Antigravity's official above-composer popup slot (.hidden-if-empty inside agent-input-box)
+      if (target) {
+        const inputBox = target.closest('[data-testid="agent-input-box"]');
+        const composerOuter = target.closest('.surface-composer') || target;
+        if (inputBox) {
+          for (const child of inputBox.children) {
+            if (child === composerOuter || child.contains(target)) continue;
+            const cr = child.getBoundingClientRect();
+            if (cr.height >= 16 && cr.width >= 80 && cr.bottom <= rect.top + 28) {
+              return true;
+            }
+          }
+          // Also check immediate preceding sibling of agent-input-box if it sits right above the composer
+          let prev = inputBox.previousElementSibling;
+          while (prev && prev.getBoundingClientRect().height < 4) prev = prev.previousElementSibling;
+          if (prev && !prev.matches('[data-testid="autoscroll-viewport"]') && !prev.querySelector('[data-testid="autoscroll-viewport"]')) {
+            const pr = prev.getBoundingClientRect();
+            if (pr.height >= 20 && pr.height < window.innerHeight * 0.68 && pr.width >= rect.width * 0.35 && pr.bottom <= rect.top + 24 && pr.bottom >= rect.top - 48) {
+              return true;
+            }
+          }
+        }
+      }
+
+      // 2. Stack-aware hit-test (uses elementsFromPoint so our own pavilion host never masks the popup beneath it)
+      // Avoid probing dead-center so the floating "scroll to bottom" arrow button does not cause false positives
       const probes = [
-        [rect.right - 36, rect.top - 26],
-        [rect.right - 52, rect.top - 42],
-        [rect.right - 110, rect.top - 28],
-        [rect.left + 44, rect.top - 26],
+        [rect.right - 36, rect.top - 24],
+        [rect.right - 56, rect.top - 40],
+        [rect.right - 110, rect.top - 26],
+        [rect.left + 44, rect.top - 24],
       ];
       for (const [px, py] of probes) {
         if (px < 0 || py < 0 || px >= window.innerWidth || py >= window.innerHeight) continue;
-        const hit = document.elementFromPoint(px, py);
-        if (!hit) continue;
-        if (target && (hit === target || target.contains(hit))) continue;
-        if (hit.closest('[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]')) {
-          return true;
-        }
-        // Direct hit on an interactive button right above the right edge of the composer (e.g. "跳过" / Submit)
-        const hitBtn = hit.closest('button');
-        if (hitBtn && !hitBtn.closest('[data-testid="conversation-view"], [data-testid="planner-response-text"], [data-testid="user-message-bubble"]')) {
-          const br = hitBtn.getBoundingClientRect();
-          if (br.bottom <= rect.top + 10 && br.top >= rect.top - 120) return true;
-        }
-        let el = hit;
-        for (let depth = 0; el && depth < 8 && el !== document.body; depth++, el = el.parentElement) {
-          if (target && (el === target || el.contains(target))) break;
-          if (el.matches?.('[data-testid="conversation-view"], [data-testid="planner-response-text"]')) break;
-          const cs = getComputedStyle(el);
-          const bg = cs.backgroundColor || '';
-          const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
-          const hasSolidBg = Boolean(m && (m[4] === undefined || parseFloat(m[4]) >= 0.35));
-          const hasGlassBg = (cs.backdropFilter && cs.backdropFilter !== 'none') || (cs.backgroundImage && cs.backgroundImage !== 'none');
-          const hasRadius = parseFloat(cs.borderTopLeftRadius) >= 10;
-          const hasShadowOrBorder = (cs.boxShadow && cs.boxShadow !== 'none') || parseFloat(cs.borderBottomWidth) >= 1;
-          const r = el.getBoundingClientRect();
-          if ((hasSolidBg || hasGlassBg) && hasRadius && hasShadowOrBorder && r.width >= rect.width * 0.45 && r.height >= 64 && r.height < window.innerHeight * 0.78 && r.bottom <= rect.top + 18) {
+        const stack = typeof document.elementsFromPoint === 'function'
+          ? document.elementsFromPoint(px, py)
+          : [document.elementFromPoint(px, py)].filter(Boolean);
+        for (const el of stack) {
+          if (!el || el === document.body || el === document.documentElement) break;
+          // Skip our own Song Danqing overlay hosts
+          if (el === host || el === underHost || host?.contains(el) || underHost?.contains(el)) continue;
+          if (target && (el === target || target.contains(el))) continue;
+          // Stop once we reach the scrolling chat viewport — anything beneath is normal chat history
+          if (el.matches?.('[data-testid="autoscroll-viewport"]')) break;
+
+          if (el.closest?.('[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]')) {
             return true;
+          }
+          // Interactive button sitting immediately above composer right/left edge (e.g. "跳过" / blue Submit button)
+          const btn = el.closest?.('button, [role="button"]');
+          if (btn && !btn.closest('[data-testid="autoscroll-viewport"], [data-testid="planner-response-text"], [data-testid="user-message-bubble"]')) {
+            const br = btn.getBoundingClientRect();
+            const isSmallCenterScrollBtn = br.width <= 40 && br.height <= 40 && !(btn.textContent || '').trim() && Math.abs((br.left + br.right) * 0.5 - (rect.left + rect.right) * 0.5) < 90;
+            if (!isSmallCenterScrollBtn && br.bottom <= rect.top + 14 && br.top >= rect.top - 120) return true;
+          }
+          // Card-like popup container above composer outside chat scroll viewport
+          if (!el.closest?.('[data-testid="autoscroll-viewport"]')) {
+            const cs = getComputedStyle(el);
+            const bg = cs.backgroundColor || '';
+            const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+            const hasSolidBg = Boolean(m && (m[4] === undefined || parseFloat(m[4]) >= 0.35));
+            const hasGlassBg = (cs.backdropFilter && cs.backdropFilter !== 'none') || (cs.backgroundImage && cs.backgroundImage !== 'none');
+            const hasRadius = parseFloat(cs.borderTopLeftRadius) >= 8;
+            const hasShadowOrBorder = (cs.boxShadow && cs.boxShadow !== 'none') || parseFloat(cs.borderBottomWidth) >= 1;
+            const er = el.getBoundingClientRect();
+            if ((hasSolidBg || hasGlassBg) && hasRadius && hasShadowOrBorder && er.width >= rect.width * 0.40 && er.height >= 24 && er.height < window.innerHeight * 0.78 && er.bottom <= rect.top + 20) {
+              return true;
+            }
           }
         }
       }
@@ -913,11 +960,15 @@
     }
 
     let lastGlobalThemeMode = '';
+    let lastMonitorThemeMode = '';
     let dockObserver = null;
     let observedDockRoot = null;
+    let monitorObserver = null;
+    let observedMonitorRoot = null;
     let adoptedGlobalSheet = null;
     const GLOBAL_STYLE_ID = 'agy-song-bloom-global-theme';
     const DOCK_STYLE_ID = 'agy-song-bloom-dock-theme';
+    const MONITOR_STYLE_ID = 'agy-song-danqing-monitor-theme';
     const STANDALONE_BG_ID = 'agy-song-danqing-bg';
     const STANDALONE_FONT_ID = 'agy-song-danqing-fonts';
 
@@ -1048,20 +1099,102 @@
           color: #faf5e8 !important;
         }
 
-        /* 2b. Neutralize greenish/cold hover states on collapsible & muted buttons */
+        /* 2b. Unified Song Semantic Tokens (covers Automations, Plugins, Settings & all native dialogs) */
         html[data-song-theme="light"] {
+          --background: rgba(249, 245, 236, 0.88) !important;
+          --card: rgba(252, 249, 242, 0.86) !important;
+          --popover: rgba(251, 248, 240, 0.94) !important;
+          --sidebar: rgba(244, 239, 227, 0.88) !important;
+          --primary: #3b6d61 !important;
+          --primary-foreground: #faf7f0 !important;
+          --secondary: rgba(156, 140, 114, 0.12) !important;
           --muted: rgba(178, 160, 130, 0.14) !important;
           --accent: rgba(178, 160, 130, 0.15) !important;
+          --border: rgba(156, 140, 114, 0.24) !important;
+          --ring: rgba(61, 110, 98, 0.45) !important;
         }
         html[data-song-theme="dark"] {
+          --background: rgba(17, 21, 25, 0.88) !important;
+          --card: rgba(24, 29, 34, 0.84) !important;
+          --popover: rgba(21, 26, 31, 0.94) !important;
+          --sidebar: rgba(20, 24, 28, 0.88) !important;
+          --primary: #6b9e8e !important;
+          --primary-foreground: #12171b !important;
+          --secondary: rgba(204, 178, 128, 0.11) !important;
           --muted: rgba(204, 178, 128, 0.12) !important;
           --accent: rgba(204, 178, 128, 0.14) !important;
+          --border: rgba(196, 182, 152, 0.18) !important;
+          --ring: rgba(124, 174, 158, 0.45) !important;
         }
         html[data-song-theme="light"] :is([data-testid="worked-for-collapsible"], [data-testid="tool-group-collapsible"], .hover\\:bg-muted):hover {
           background-color: rgba(178, 160, 130, 0.15) !important;
         }
         html[data-song-theme="dark"] :is([data-testid="worked-for-collapsible"], [data-testid="tool-group-collapsible"], .hover\\:bg-muted):hover {
           background-color: rgba(204, 178, 128, 0.13) !important;
+        }
+
+        /* 2b-2. Settings Dialog, Automations & Plugins Pages (Xuan-Paper Glass + Celadon Accents) */
+        html[data-song-theme="light"] [role="dialog"] {
+          background: linear-gradient(155deg, rgba(252, 249, 242, 0.94), rgba(245, 240, 228, 0.91)) !important;
+          border-color: rgba(168, 152, 124, 0.34) !important;
+          box-shadow: 0 18px 48px rgba(42, 34, 22, 0.16), inset 0 1px 0 rgba(255, 253, 248, 0.92) !important;
+          backdrop-filter: blur(20px) saturate(110%) !important;
+          -webkit-backdrop-filter: blur(20px) saturate(110%) !important;
+        }
+        html[data-song-theme="dark"] [role="dialog"] {
+          background: linear-gradient(155deg, rgba(22, 27, 32, 0.94), rgba(15, 19, 23, 0.92)) !important;
+          border-color: rgba(196, 182, 152, 0.22) !important;
+          box-shadow: 0 20px 54px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 248, 232, 0.08) !important;
+          backdrop-filter: blur(20px) saturate(112%) !important;
+          -webkit-backdrop-filter: blur(20px) saturate(112%) !important;
+        }
+        html[data-song-theme="light"] [role="dialog"] :is(aside, nav, .bg-sidebar, .bg-muted\\/40, .bg-muted\\/50) {
+          background-color: rgba(243, 238, 226, 0.78) !important;
+        }
+        html[data-song-theme="dark"] [role="dialog"] :is(aside, nav, .bg-sidebar, .bg-muted\\/40, .bg-muted\\/50) {
+          background-color: rgba(18, 22, 26, 0.78) !important;
+        }
+        html[data-song-theme="light"] .agy-sheet > div.bg-background,
+        html[data-song-theme="light"] .agy-sheet [class*="bg-white"] {
+          background-color: rgba(250, 246, 238, 0.84) !important;
+          backdrop-filter: blur(14px) saturate(108%) !important;
+        }
+        html[data-song-theme="dark"] .agy-sheet > div.bg-background {
+          background-color: rgba(17, 21, 25, 0.84) !important;
+          backdrop-filter: blur(14px) saturate(110%) !important;
+        }
+        /* Replace stark electric-blue buttons, toggles, selected cards & links across Settings / Automations / Plugins */
+        html[data-song-theme="light"] :is(button[role="switch"][aria-checked="true"], button[role="switch"][data-state="checked"]) {
+          background-color: #3b6d61 !important;
+        }
+        html[data-song-theme="dark"] :is(button[role="switch"][aria-checked="true"], button[role="switch"][data-state="checked"]) {
+          background-color: #6b9e8e !important;
+        }
+        html[data-song-theme="light"] :is([role="dialog"], .agy-sheet) :is([class*="bg-blue-600"], [class*="bg-blue-500"], [class*="bg-indigo-600"]) {
+          background-color: #3b6d61 !important;
+          color: #faf7f0 !important;
+        }
+        html[data-song-theme="dark"] :is([role="dialog"], .agy-sheet) :is([class*="bg-blue-600"], [class*="bg-blue-500"], [class*="bg-indigo-600"]) {
+          background-color: #5b8f7f !important;
+          color: #f6f2e8 !important;
+        }
+        html[data-song-theme="light"] :is([role="dialog"], .agy-sheet) :is([class*="bg-blue-50"], [class*="bg-indigo-50"], [class*="bg-blue-500/"], [class*="bg-primary/5"], [class*="bg-primary/10"]) {
+          background-color: rgba(61, 110, 98, 0.085) !important;
+        }
+        html[data-song-theme="dark"] :is([role="dialog"], .agy-sheet) :is([class*="bg-blue-50"], [class*="bg-indigo-50"], [class*="bg-blue-500/"], [class*="bg-primary/5"], [class*="bg-primary/10"]) {
+          background-color: rgba(116, 168, 152, 0.13) !important;
+        }
+        html[data-song-theme="light"] :is([role="dialog"], .agy-sheet) :is([class*="border-blue-"], [class*="border-indigo-"], [class*="border-primary"]) {
+          border-color: rgba(61, 110, 98, 0.48) !important;
+        }
+        html[data-song-theme="dark"] :is([role="dialog"], .agy-sheet) :is([class*="border-blue-"], [class*="border-indigo-"], [class*="border-primary"]) {
+          border-color: rgba(124, 174, 158, 0.50) !important;
+        }
+        html[data-song-theme="light"] :is([role="dialog"], .agy-sheet) :is([class*="text-blue-600"], [class*="text-blue-500"], [class*="text-indigo-600"]) {
+          color: #2e5c50 !important;
+        }
+        html[data-song-theme="dark"] :is([role="dialog"], .agy-sheet) :is([class*="text-blue-600"], [class*="text-blue-500"], [class*="text-indigo-600"]) {
+          color: #8ec9b6 !important;
         }
 
         /* 2c. Song Xuan-Paper / Jade Matte Glass (replaces cold iOS blue-white liquid glass) */
@@ -1278,6 +1411,171 @@
           opacity: 0.84 !important;
           transition: filter 0.35s ease, opacity 0.35s ease !important;
         }
+
+        /* 6. Sidebar Monitor Nav Cost Pill */
+        html[data-song-theme="light"] #agy-beautify-monitor-nav .agy-mon-badge {
+          background: rgba(61, 110, 98, 0.14) !important;
+          color: #2d5c50 !important;
+        }
+        html[data-song-theme="dark"] #agy-beautify-monitor-nav .agy-mon-badge {
+          background: rgba(126, 188, 168, 0.18) !important;
+          color: #d8bc80 !important;
+        }
+
+        /* 7. Markdown Tables, Composer Send Button, Native Menus & Right Aux Preview Pane */
+        html[data-song-theme="light"] .agy-md-table {
+          background: rgba(252, 249, 242, 0.86) !important;
+          border: 1px solid rgba(168, 152, 124, 0.28) !important;
+          box-shadow: 0 2px 10px rgba(52, 42, 28, 0.04) !important;
+        }
+        html[data-song-theme="light"] .agy-md-table thead,
+        html[data-song-theme="light"] .agy-md-table thead th {
+          background: rgba(176, 160, 132, 0.12) !important;
+          color: #2c261f !important;
+          border-color: rgba(168, 152, 124, 0.24) !important;
+        }
+        html[data-song-theme="light"] .agy-md-table tbody td {
+          border-color: rgba(168, 152, 124, 0.18) !important;
+        }
+        html[data-song-theme="dark"] .agy-md-table {
+          background: rgba(22, 27, 32, 0.80) !important;
+          border: 1px solid rgba(196, 182, 152, 0.18) !important;
+        }
+        html[data-song-theme="dark"] .agy-md-table thead,
+        html[data-song-theme="dark"] .agy-md-table thead th {
+          background: rgba(255, 248, 232, 0.05) !important;
+          border-color: rgba(196, 182, 152, 0.16) !important;
+        }
+        html[data-song-theme="dark"] .agy-md-table tbody td {
+          border-color: rgba(196, 182, 152, 0.11) !important;
+        }
+
+        /* Composer primary send button ONLY (never match model-selector-trigger whose aria-label mentions 发送) */
+        html[data-song-theme="light"] .surface-composer-card :is([data-testid="send-button"], button[aria-label="Send"], button[aria-label="发送"], button[type="submit"]):not([data-testid="model-selector-trigger"]) {
+          background-color: #3b6d61 !important;
+          color: #faf7f0 !important;
+        }
+        html[data-song-theme="light"] .surface-composer-card :is([data-testid="send-button"], button[aria-label="Send"], button[aria-label="发送"], button[type="submit"]):not([data-testid="model-selector-trigger"]):hover {
+          background-color: #2f5a50 !important;
+        }
+        html[data-song-theme="dark"] .surface-composer-card :is([data-testid="send-button"], button[aria-label="Send"], button[aria-label="发送"], button[type="submit"]):not([data-testid="model-selector-trigger"]) {
+          background-color: #5d9282 !important;
+          color: #11161a !important;
+        }
+
+        /* Native Dropdown Menus, Select Lists & Context Popovers */
+        html[data-song-theme="light"] :is([role="menu"], [role="listbox"], [data-radix-menu-content], [data-radix-select-content]) {
+          background: rgba(252, 249, 242, 0.94) !important;
+          border-color: rgba(168, 152, 124, 0.34) !important;
+          box-shadow: 0 10px 28px rgba(42, 34, 22, 0.12) !important;
+          backdrop-filter: blur(16px) saturate(110%) !important;
+        }
+        html[data-song-theme="dark"] :is([role="menu"], [role="listbox"], [data-radix-menu-content], [data-radix-select-content]) {
+          background: rgba(21, 26, 31, 0.94) !important;
+          border-color: rgba(196, 182, 152, 0.22) !important;
+          box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48) !important;
+          backdrop-filter: blur(16px) saturate(112%) !important;
+        }
+
+        /* Right Aux / Artifact Preview Pane Harmonization */
+        html[data-song-theme="light"] [data-testid="aux-pane-split"] > div:last-child:not(:first-child) {
+          background: rgba(250, 246, 238, 0.84) !important;
+          border-left: 1px solid rgba(168, 152, 124, 0.24) !important;
+          backdrop-filter: blur(14px) saturate(108%) !important;
+        }
+        html[data-song-theme="dark"] [data-testid="aux-pane-split"] > div:last-child:not(:first-child) {
+          background: rgba(17, 21, 25, 0.84) !important;
+          border-left: 1px solid rgba(196, 182, 152, 0.16) !important;
+          backdrop-filter: blur(14px) saturate(110%) !important;
+        }
+
+        /* 8. Xuan-Paper Micro-Grain Texture + Scroll Edge Feathering */
+        body::after {
+          content: "" !important;
+          position: fixed !important;
+          inset: 0 !important;
+          z-index: 0 !important;
+          pointer-events: none !important;
+          background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.55'/%3E%3C/svg%3E") !important;
+          background-repeat: repeat !important;
+        }
+        html[data-song-theme="light"] body::after {
+          opacity: 0.032 !important;
+          mix-blend-mode: multiply !important;
+        }
+        html[data-song-theme="dark"] body::after {
+          opacity: 0.022 !important;
+          mix-blend-mode: screen !important;
+        }
+        [data-testid="autoscroll-viewport"] {
+          -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 20px, #000 calc(100% - 24px), transparent 100%) !important;
+          mask-image: linear-gradient(to bottom, transparent 0%, #000 20px, #000 calc(100% - 24px), transparent 100%) !important;
+        }
+
+        /* 9. Song-Edition Book Typography (Headings, Blockquotes, Ink Dividers, Stele Code Blocks) */
+        html[data-song-theme="light"] [data-testid="conversation-view"] h2 {
+          padding-bottom: 5px !important;
+          border-bottom: 1px solid rgba(138, 122, 98, 0.24) !important;
+          letter-spacing: 0.03em !important;
+        }
+        html[data-song-theme="dark"] [data-testid="conversation-view"] h2 {
+          padding-bottom: 5px !important;
+          border-bottom: 1px solid rgba(204, 178, 128, 0.20) !important;
+          letter-spacing: 0.03em !important;
+        }
+        html[data-song-theme="light"] [data-testid="conversation-view"] h3 {
+          border-left: 2.5px solid rgba(61, 110, 98, 0.56) !important;
+          padding-left: 9px !important;
+          letter-spacing: 0.02em !important;
+        }
+        html[data-song-theme="dark"] [data-testid="conversation-view"] h3 {
+          border-left: 2.5px solid rgba(196, 172, 124, 0.58) !important;
+          padding-left: 9px !important;
+          letter-spacing: 0.02em !important;
+        }
+        html[data-song-theme="light"] [data-testid="conversation-view"] blockquote {
+          border-left: 2.5px solid rgba(164, 68, 58, 0.62) !important;
+          background: rgba(176, 160, 132, 0.085) !important;
+          border-radius: 0 8px 8px 0 !important;
+          padding: 8px 14px !important;
+        }
+        html[data-song-theme="dark"] [data-testid="conversation-view"] blockquote {
+          border-left: 2.5px solid rgba(208, 120, 108, 0.58) !important;
+          background: rgba(204, 178, 128, 0.07) !important;
+          border-radius: 0 8px 8px 0 !important;
+          padding: 8px 14px !important;
+        }
+        html[data-song-theme="light"] [data-testid="conversation-view"] hr {
+          border: 0 !important;
+          height: 1px !important;
+          background: linear-gradient(90deg, transparent 0%, rgba(120, 108, 90, 0.34) 22%, rgba(120, 108, 90, 0.34) 78%, transparent 100%) !important;
+        }
+        html[data-song-theme="dark"] [data-testid="conversation-view"] hr {
+          border: 0 !important;
+          height: 1px !important;
+          background: linear-gradient(90deg, transparent 0%, rgba(204, 178, 128, 0.28) 22%, rgba(204, 178, 128, 0.28) 78%, transparent 100%) !important;
+        }
+        html[data-song-theme="light"] [data-testid="conversation-view"] pre {
+          background: rgba(244, 239, 228, 0.86) !important;
+          border: 1px solid rgba(156, 140, 114, 0.28) !important;
+          border-radius: 10px !important;
+          box-shadow: inset 0 1px 0 rgba(255, 253, 248, 0.82), 0 2px 8px rgba(52, 42, 28, 0.04) !important;
+        }
+        html[data-song-theme="dark"] [data-testid="conversation-view"] pre {
+          background: rgba(15, 19, 23, 0.84) !important;
+          border: 1px solid rgba(196, 182, 152, 0.18) !important;
+          border-radius: 10px !important;
+          box-shadow: inset 0 1px 0 rgba(255, 248, 232, 0.05), 0 4px 14px rgba(0, 0, 0, 0.28) !important;
+        }
+
+        /* 10. Unrolling-Scroll Damping for Dialogs & Popovers */
+        @keyframes songScrollReveal {
+          from { opacity: 0; transform: translateY(5px) scale(0.992); }
+          to { opacity: 1; transform: translateY(0) scale(1); }
+        }
+        [role="dialog"], [role="menu"], [role="listbox"] {
+          animation: songScrollReveal 220ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+        }
       `;
     }
 
@@ -1386,6 +1684,427 @@
       `;
     }
 
+    function buildMonitorSongCss(dark) {
+      if (!dark) {
+        return `
+          .shell {
+            color: #1c1a17 !important;
+            background:
+              radial-gradient(ellipse 68% 42% at 88% 8%, rgba(48, 44, 38, 0.085) 0%, transparent 68%),
+              radial-gradient(ellipse 56% 38% at 10% 94%, rgba(58, 54, 48, 0.075) 0%, transparent 70%),
+              rgba(245, 241, 232, 0.78) !important;
+            backdrop-filter: blur(18px) saturate(92%) !important;
+            -webkit-backdrop-filter: blur(18px) saturate(92%) !important;
+          }
+          .shell.entering { animation: fadeSlide 240ms cubic-bezier(0.22, 1, 0.36, 1) !important; }
+          .shell::-webkit-scrollbar-thumb { background: rgba(45, 42, 38, 0.24) !important; }
+          .logo-box {
+            background: linear-gradient(145deg, #b03d34, #8d2c25) !important;
+            border: 1px solid rgba(130, 36, 30, 0.55) !important;
+            box-shadow: 0 5px 14px rgba(138, 44, 36, 0.22), inset 0 1px 0 rgba(255, 238, 232, 0.35) !important;
+            border-radius: 9px !important;
+          }
+          .title-h h1 {
+            font-family: "宋徽宗瘦金体", "FZSJSJW--GB1-0", "Noto Serif SC", "STSong", serif !important;
+            font-weight: 600 !important;
+            letter-spacing: 0.08em !important;
+            color: #1a1815 !important;
+          }
+          .card-hd h2 {
+            font-family: "Source Serif 4", "Noto Serif SC", "STSong", serif !important;
+            color: #1f1d1a !important;
+            letter-spacing: 0.03em !important;
+          }
+          .subtitle, .kpi-lbl, .hd-meta, .c-val, .c-lbl, .heat-days, .heat-months, .heat-scale,
+          .m-tok, .m-rate, .rank-sub, .sess-time, .sm-k, .log-kpi-top, .log-kpi-sub {
+            color: #746e64 !important;
+          }
+          .kpi-sub, .leg-top, .heat-foot, .rank-val { color: #47433c !important; }
+          .nav-tabs, .seg {
+            background: rgba(250, 247, 240, 0.86) !important;
+            border: 1px solid rgba(45, 42, 38, 0.16) !important;
+          }
+          .nav-tabs button, .seg button { color: #544f47 !important; }
+          .nav-tabs button:hover, .seg button:hover { color: #191714 !important; }
+          .nav-tabs button.on {
+            background: linear-gradient(135deg, #272420, #3f3b35) !important;
+            color: #f7f3ea !important;
+            box-shadow: 0 3px 10px rgba(28, 25, 21, 0.22) !important;
+          }
+          .seg button.on {
+            background: #2b2824 !important;
+            color: #f7f3ea !important;
+          }
+          .mini-seg { background: rgba(45, 42, 38, 0.08) !important; }
+          .mini-seg button { color: #5a554d !important; }
+          .mini-seg button.on {
+            background: #fcfaf4 !important;
+            color: #1f1c18 !important;
+            box-shadow: 0 1px 4px rgba(28, 25, 21, 0.10) !important;
+          }
+          .act-btn {
+            background: rgba(252, 249, 242, 0.88) !important;
+            border: 1px solid rgba(45, 42, 38, 0.18) !important;
+            color: #25221e !important;
+            box-shadow: inset 0 1px 0 rgba(255, 253, 248, 0.90) !important;
+          }
+          .act-btn:hover { border-color: rgba(38, 35, 30, 0.45) !important; background: rgba(246, 241, 232, 0.96) !important; }
+          .card, .log-kpi, .log-card, .sess-card {
+            background: linear-gradient(160deg, rgba(252, 249, 243, 0.88), rgba(245, 240, 230, 0.78)) !important;
+            border: 1px solid rgba(45, 42, 38, 0.14) !important;
+            box-shadow: 0 6px 20px rgba(34, 30, 24, 0.055), inset 0 1px 0 rgba(255, 253, 249, 0.90) !important;
+          }
+          .sess-card:hover { border-color: rgba(45, 42, 38, 0.36) !important; }
+          .grad-blue {
+            background: linear-gradient(90deg, #181614, #4f4a43) !important;
+            -webkit-background-clip: text !important; -webkit-text-fill-color: transparent !important;
+          }
+          .grad-usd {
+            background: linear-gradient(90deg, #9d372f, #6e4533) !important;
+            -webkit-background-clip: text !important; -webkit-text-fill-color: transparent !important;
+          }
+          .grad-save {
+            background: linear-gradient(90deg, #32423d, #626e68) !important;
+            -webkit-background-clip: text !important; -webkit-text-fill-color: transparent !important;
+          }
+          .kpi-tag {
+            background: rgba(168, 59, 50, 0.10) !important;
+            color: #9b352d !important;
+            border: 1px solid rgba(168, 59, 50, 0.18) !important;
+          }
+          .c-bar {
+            background: linear-gradient(180deg, #9a948a 0%, #524d46 56%, #24211e 100%) !important;
+            box-shadow: 0 3px 10px rgba(32, 29, 25, 0.18) !important;
+          }
+          .c-col:hover .c-bar {
+            background: linear-gradient(180deg, #b8534a 0%, #4d4740 48%, #1d1b18 100%) !important;
+            filter: none !important;
+          }
+          .leg-item {
+            background: rgba(45, 42, 38, 0.04) !important;
+            border-color: rgba(45, 42, 38, 0.11) !important;
+          }
+          .leg-extra, .m-usd, .sm-usd { color: #96362e !important; }
+          /* 墨分五色：清墨 -> 淡墨 -> 重墨 -> 浓墨 -> 焦墨 */
+          .h-cell.lv0, .heat-scale i:nth-of-type(1) { background: rgba(45, 42, 38, 0.06) !important; }
+          .h-cell.lv1, .heat-scale i:nth-of-type(2) { background: rgba(45, 42, 38, 0.19) !important; }
+          .h-cell.lv2, .heat-scale i:nth-of-type(3) { background: rgba(45, 42, 38, 0.39) !important; }
+          .h-cell.lv3, .heat-scale i:nth-of-type(4) { background: rgba(34, 31, 28, 0.66) !important; }
+          .h-cell.lv4, .heat-scale i:nth-of-type(5) { background: #1c1a17 !important; }
+          .h-cell:hover { border-color: #1c1a17 !important; }
+          .h-cell.sel { border-color: #a83b32 !important; box-shadow: 0 0 0 1px #a83b32 !important; }
+          .heat-foot, .quota-strip { border-top-color: rgba(45, 42, 38, 0.12) !important; }
+          .track { background: rgba(45, 42, 38, 0.10) !important; }
+          .fill { background: linear-gradient(90deg, #221f1c 0%, #57524a 62%, #9a9388 100%) !important; }
+          .search-inp {
+            background: #fcfaf4 !important;
+            border-color: rgba(45, 42, 38, 0.18) !important;
+            color: #1c1a17 !important;
+          }
+          .search-inp:focus { border-color: #3a3630 !important; }
+          .ws-pill, .s-tag, .log-kpi-pill {
+            background: rgba(45, 42, 38, 0.055) !important;
+            border-color: rgba(45, 42, 38, 0.13) !important;
+            color: #49453e !important;
+          }
+          .ws-pill.on {
+            border-color: #2b2824 !important;
+            background: #2b2824 !important;
+            color: #f7f3ea !important;
+          }
+          table.log-tbl thead th {
+            background: rgba(45, 42, 38, 0.055) !important;
+            border-bottom-color: rgba(45, 42, 38, 0.15) !important;
+            color: #666057 !important;
+          }
+          table.log-tbl tbody tr { border-bottom-color: rgba(45, 42, 38, 0.10) !important; }
+          table.log-tbl tbody tr:hover { background: rgba(45, 42, 38, 0.055) !important; }
+        `;
+      }
+      return `
+        .shell {
+          color: #e6e0d4 !important;
+          background:
+            radial-gradient(ellipse 68% 42% at 88% 8%, rgba(214, 206, 192, 0.055) 0%, transparent 68%),
+            radial-gradient(ellipse 56% 38% at 10% 94%, rgba(180, 174, 162, 0.045) 0%, transparent 70%),
+            rgba(15, 16, 17, 0.78) !important;
+          backdrop-filter: blur(18px) saturate(95%) !important;
+          -webkit-backdrop-filter: blur(18px) saturate(95%) !important;
+        }
+        .shell.entering { animation: fadeSlide 240ms cubic-bezier(0.22, 1, 0.36, 1) !important; }
+        .shell::-webkit-scrollbar-thumb { background: rgba(212, 204, 190, 0.22) !important; }
+        .logo-box {
+          background: linear-gradient(145deg, #a83c33, #7c2721) !important;
+          border: 1px solid rgba(210, 96, 86, 0.36) !important;
+          box-shadow: 0 6px 18px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 224, 218, 0.24) !important;
+          border-radius: 9px !important;
+        }
+        .title-h h1 {
+          font-family: "宋徽宗瘦金体", "FZSJSJW--GB1-0", "Noto Serif SC", "STSong", serif !important;
+          font-weight: 600 !important;
+          letter-spacing: 0.08em !important;
+          color: #f0ebe0 !important;
+        }
+        .card-hd h2 {
+          font-family: "Source Serif 4", "Noto Serif SC", "STSong", serif !important;
+          color: #ebe5d8 !important;
+        }
+        .subtitle, .kpi-lbl, .hd-meta, .c-val, .c-lbl, .heat-days, .heat-months, .heat-scale,
+        .m-tok, .m-rate, .rank-sub, .sess-time, .sm-k, .log-kpi-top, .log-kpi-sub {
+          color: rgba(206, 199, 186, 0.62) !important;
+        }
+        .kpi-sub, .leg-top, .heat-foot, .rank-val { color: rgba(228, 222, 210, 0.82) !important; }
+        .nav-tabs, .seg {
+          background: rgba(24, 25, 27, 0.78) !important;
+          border: 1px solid rgba(214, 206, 192, 0.16) !important;
+        }
+        .nav-tabs button, .seg button { color: rgba(218, 212, 200, 0.72) !important; }
+        .nav-tabs button:hover, .seg button:hover { color: #f4efe4 !important; }
+        .nav-tabs button.on {
+          background: linear-gradient(135deg, #dcd5c6, #b8b0a0) !important;
+          color: #171614 !important;
+          box-shadow: 0 3px 12px rgba(0, 0, 0, 0.34) !important;
+        }
+        .seg button.on {
+          background: rgba(220, 213, 198, 0.22) !important;
+          color: #f6f2e8 !important;
+        }
+        .mini-seg { background: rgba(255, 250, 240, 0.06) !important; }
+        .mini-seg button.on {
+          background: rgba(220, 213, 198, 0.20) !important;
+          color: #f4efe4 !important;
+        }
+        .act-btn {
+          background: rgba(26, 27, 29, 0.84) !important;
+          border: 1px solid rgba(214, 206, 192, 0.18) !important;
+          color: #e6e0d4 !important;
+          box-shadow: inset 0 1px 0 rgba(255, 250, 240, 0.06) !important;
+        }
+        .act-btn:hover { border-color: rgba(214, 206, 192, 0.42) !important; }
+        .card, .log-kpi, .log-card, .sess-card {
+          background: linear-gradient(160deg, rgba(26, 27, 29, 0.86), rgba(18, 19, 21, 0.80)) !important;
+          border: 1px solid rgba(214, 206, 192, 0.15) !important;
+          box-shadow: 0 10px 28px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 250, 240, 0.05) !important;
+        }
+        .sess-card:hover { border-color: rgba(214, 206, 192, 0.36) !important; }
+        .grad-blue {
+          background: linear-gradient(90deg, #f2ede2, #b4aba0) !important;
+          -webkit-background-clip: text !important; -webkit-text-fill-color: transparent !important;
+        }
+        .grad-usd {
+          background: linear-gradient(90deg, #dc7266, #d4b08c) !important;
+          -webkit-background-clip: text !important; -webkit-text-fill-color: transparent !important;
+        }
+        .grad-save {
+          background: linear-gradient(90deg, #b8c6be, #dcd5c6) !important;
+          -webkit-background-clip: text !important; -webkit-text-fill-color: transparent !important;
+        }
+        .kpi-tag {
+          background: rgba(204, 86, 76, 0.18) !important;
+          color: #e5938a !important;
+        }
+        .c-bar {
+          background: linear-gradient(180deg, #e0d9ca 0%, #948d82 55%, #4a4640 100%) !important;
+          box-shadow: 0 4px 12px rgba(0, 0, 0, 0.36) !important;
+        }
+        .leg-item {
+          background: rgba(255, 250, 240, 0.035) !important;
+          border-color: rgba(214, 206, 192, 0.12) !important;
+        }
+        .leg-extra, .m-usd, .sm-usd { color: #dc8176 !important; }
+        .h-cell.lv0, .heat-scale i:nth-of-type(1) { background: rgba(255, 250, 240, 0.05) !important; }
+        .h-cell.lv1, .heat-scale i:nth-of-type(2) { background: rgba(214, 206, 192, 0.20) !important; }
+        .h-cell.lv2, .heat-scale i:nth-of-type(3) { background: rgba(214, 206, 192, 0.42) !important; }
+        .h-cell.lv3, .heat-scale i:nth-of-type(4) { background: rgba(226, 219, 206, 0.68) !important; }
+        .h-cell.lv4, .heat-scale i:nth-of-type(5) { background: #ede6d8 !important; }
+        .h-cell.sel { border-color: #d65b50 !important; box-shadow: 0 0 0 1px #d65b50 !important; }
+        .heat-foot, .quota-strip { border-top-color: rgba(214, 206, 192, 0.12) !important; }
+        .track { background: rgba(255, 250, 240, 0.08) !important; }
+        .fill { background: linear-gradient(90deg, #e2dbcc 0%, #999286 65%, #5c574f 100%) !important; }
+        .search-inp {
+          background: rgba(20, 21, 23, 0.84) !important;
+          border-color: rgba(214, 206, 192, 0.18) !important;
+          color: #ece6da !important;
+        }
+        .search-inp:focus { border-color: rgba(226, 219, 206, 0.48) !important; }
+        .ws-pill, .s-tag, .log-kpi-pill {
+          background: rgba(255, 250, 240, 0.045) !important;
+          border-color: rgba(214, 206, 192, 0.14) !important;
+          color: #cec7b8 !important;
+        }
+        .ws-pill.on {
+          border-color: #dcd5c6 !important;
+          background: rgba(220, 213, 198, 0.20) !important;
+          color: #f6f2e8 !important;
+        }
+        table.log-tbl thead th {
+          background: rgba(255, 250, 240, 0.035) !important;
+          border-bottom-color: rgba(214, 206, 192, 0.14) !important;
+          color: rgba(206, 199, 186, 0.68) !important;
+        }
+        table.log-tbl tbody tr { border-bottom-color: rgba(214, 206, 192, 0.09) !important; }
+        table.log-tbl tbody tr:hover { background: rgba(255, 250, 240, 0.04) !important; }
+      `;
+    }
+
+    function ensureMonitorStyle(shadowRoot, dark) {
+      if (!shadowRoot) return;
+      const mode = dark ? 'dark' : 'light';
+      let mStyle = shadowRoot.getElementById(MONITOR_STYLE_ID);
+      if (!mStyle) {
+        mStyle = document.createElement('style');
+        mStyle.id = MONITOR_STYLE_ID;
+        mStyle.textContent = buildMonitorSongCss(dark);
+        shadowRoot.appendChild(mStyle);
+        lastMonitorThemeMode = mode;
+      } else if (lastMonitorThemeMode !== mode || !mStyle.textContent) {
+        mStyle.textContent = buildMonitorSongCss(dark);
+        lastMonitorThemeMode = mode;
+      } else if (shadowRoot.lastElementChild !== mStyle) {
+        shadowRoot.appendChild(mStyle);
+      }
+    }
+
+    function syncMonitorOverlayTheme(dark) {
+      const monHost = document.getElementById('agy-beautify-monitor-overlay');
+      const monRoot = monHost?.shadowRoot;
+      if (monRoot) {
+        ensureMonitorStyle(monRoot, dark);
+        if (observedMonitorRoot !== monRoot) {
+          monitorObserver?.disconnect();
+          observedMonitorRoot = monRoot;
+          monitorObserver = new MutationObserver(() => {
+            if (!disposed) ensureMonitorStyle(monRoot, isDarkTheme);
+          });
+          monitorObserver.observe(monRoot, { childList: true });
+        }
+      } else if (observedMonitorRoot) {
+        monitorObserver?.disconnect();
+        monitorObserver = null;
+        observedMonitorRoot = null;
+      }
+    }
+
+    const AUX_STYLE_ID = 'agy-song-danqing-aux-theme';
+    function buildAuxBeautifyCss(hostIdName, dark) {
+      if (hostIdName === 'agy-beautify-model-host') {
+        return dark ? `
+          .card {
+            background: linear-gradient(155deg, rgba(22, 27, 32, 0.92), rgba(15, 19, 23, 0.88)) !important;
+            border: 1px solid rgba(196, 182, 152, 0.24) !important;
+            box-shadow: 0 14px 36px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 248, 232, 0.08) !important;
+            color: #ece4d4 !important;
+          }
+          .slider-shell { background: rgba(255, 248, 232, 0.08) !important; }
+          .slider-fill { background: linear-gradient(90deg, #4b8274, #84b6a4, #d6b676) !important; }
+          .icon-btn.active { background: rgba(124, 174, 158, 0.24) !important; color: #f3e4c3 !important; border-color: rgba(196, 182, 152, 0.36) !important; }
+          .tier-title { color: #f2ead9 !important; }
+          .model-sub { color: rgba(206, 198, 182, 0.72) !important; }
+        ` : `
+          .card {
+            background: linear-gradient(155deg, rgba(252, 249, 242, 0.94), rgba(245, 240, 228, 0.90)) !important;
+            border: 1px solid rgba(168, 152, 124, 0.36) !important;
+            box-shadow: 0 12px 32px rgba(48, 38, 24, 0.14), inset 0 1px 0 rgba(255, 253, 248, 0.94) !important;
+            color: #1f1c18 !important;
+          }
+          .slider-shell { background: rgba(140, 126, 104, 0.16) !important; }
+          .slider-fill { background: linear-gradient(90deg, #3b6d61, #6b9788) !important; }
+          .icon-btn.active { background: rgba(61, 110, 98, 0.14) !important; color: #265045 !important; border-color: rgba(61, 110, 98, 0.42) !important; }
+          .tier-title { color: #1e1b18 !important; }
+          .model-sub { color: #6e6457 !important; }
+        `;
+      }
+      if (hostIdName === 'agy-beautify-studio-host') {
+        return dark ? `
+          .studio {
+            background: linear-gradient(155deg, rgba(22, 27, 32, 0.92), rgba(15, 19, 23, 0.88)) !important;
+            border: 1px solid rgba(196, 182, 152, 0.22) !important;
+            box-shadow: 0 16px 42px rgba(0, 0, 0, 0.54), inset 0 1px 0 rgba(255, 248, 232, 0.08) !important;
+            color: #ece4d4 !important;
+          }
+          .studio button.on, .studio button.active {
+            background: linear-gradient(135deg, #3c6e62, #5b8a7b) !important;
+            border-color: rgba(140, 188, 172, 0.48) !important;
+            color: #f8f3e8 !important;
+          }
+        ` : `
+          .studio {
+            background: linear-gradient(155deg, rgba(252, 249, 242, 0.94), rgba(245, 240, 228, 0.90)) !important;
+            border: 1px solid rgba(168, 152, 124, 0.36) !important;
+            box-shadow: 0 14px 36px rgba(48, 38, 24, 0.14), inset 0 1px 0 rgba(255, 253, 248, 0.94) !important;
+            color: #1f1c18 !important;
+          }
+          .studio button.on, .studio button.active {
+            background: #3b6d61 !important;
+            border-color: #3b6d61 !important;
+            color: #faf7f0 !important;
+          }
+        `;
+      }
+      if (hostIdName === 'agy-beautify-menu-host') {
+        return dark ? `
+          :host > div {
+            background: rgba(22, 27, 32, 0.94) !important;
+            border: 1px solid rgba(196, 182, 152, 0.24) !important;
+            box-shadow: 0 12px 32px rgba(0, 0, 0, 0.52) !important;
+            color: #ece4d4 !important;
+          }
+          button:hover { background: rgba(204, 178, 128, 0.14) !important; }
+        ` : `
+          :host > div {
+            background: rgba(252, 249, 242, 0.95) !important;
+            border: 1px solid rgba(168, 152, 124, 0.36) !important;
+            box-shadow: 0 12px 28px rgba(48, 38, 24, 0.14) !important;
+            color: #1f1c18 !important;
+          }
+          button:hover { background: rgba(176, 160, 132, 0.15) !important; }
+        `;
+      }
+      // agy-beautify-toast-host
+      return dark ? `
+        :host > div {
+          background: rgba(22, 27, 32, 0.92) !important;
+          border: 1px solid rgba(196, 182, 152, 0.28) !important;
+          color: #f0e8d8 !important;
+          box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48) !important;
+        }
+      ` : `
+        :host > div {
+          background: rgba(252, 249, 242, 0.95) !important;
+          border: 1px solid rgba(168, 152, 124, 0.38) !important;
+          color: #26221c !important;
+          box-shadow: 0 8px 24px rgba(48, 38, 24, 0.14) !important;
+        }
+      `;
+    }
+
+    const AUX_BEAUTIFY_IDS = [
+      'agy-beautify-model-host',
+      'agy-beautify-studio-host',
+      'agy-beautify-menu-host',
+      'agy-beautify-toast-host',
+    ];
+    function syncAuxBeautifyOverlays(dark) {
+      const mode = dark ? 'dark' : 'light';
+      for (const hid of AUX_BEAUTIFY_IDS) {
+        const sr = document.getElementById(hid)?.shadowRoot;
+        if (!sr) continue;
+        let st = sr.getElementById(AUX_STYLE_ID);
+        if (!st) {
+          st = document.createElement('style');
+          st.id = AUX_STYLE_ID;
+          st.dataset.mode = mode;
+          st.textContent = buildAuxBeautifyCss(hid, dark);
+          sr.appendChild(st);
+        } else if (st.dataset.mode !== mode) {
+          st.dataset.mode = mode;
+          st.textContent = buildAuxBeautifyCss(hid, dark);
+        } else if (sr.lastElementChild !== st) {
+          sr.appendChild(st);
+        }
+      }
+    }
+
     function ensureDockStyle(shadowRoot, dark) {
       if (!shadowRoot) return;
       const mode = dark ? 'dark' : 'light';
@@ -1447,12 +2166,18 @@
           dockObserver.observe(dockRoot, { childList: true });
         }
       }
+      // Patch AGY Beautify full-screen Monitor overlay & auxiliary popovers
+      syncMonitorOverlayTheme(dark);
+      syncAuxBeautifyOverlays(dark);
     }
 
     function removeGlobalSongStyles() {
       dockObserver?.disconnect();
       dockObserver = null;
       observedDockRoot = null;
+      monitorObserver?.disconnect();
+      monitorObserver = null;
+      observedMonitorRoot = null;
       document.documentElement.removeAttribute('data-song-theme');
       document.documentElement.removeAttribute('data-song-standalone-bg');
       document.getElementById(STANDALONE_BG_ID)?.remove();
@@ -1464,7 +2189,12 @@
       } catch {}
       adoptedGlobalSheet = null;
       document.getElementById('agy-beautify-sidebar-dock')?.shadowRoot?.getElementById(DOCK_STYLE_ID)?.remove();
+      document.getElementById('agy-beautify-monitor-overlay')?.shadowRoot?.getElementById(MONITOR_STYLE_ID)?.remove();
+      for (const hid of AUX_BEAUTIFY_IDS) {
+        document.getElementById(hid)?.shadowRoot?.getElementById(AUX_STYLE_ID)?.remove();
+      }
       lastGlobalThemeMode = '';
+      lastMonitorThemeMode = '';
     }
 
     function updateThemeAndClasses() {
@@ -1626,16 +2356,17 @@
       const t0 = performance.now();
       const trail = [];
       const dust = [];
-      const bPetals = Array.from({ length: 8 }, () => ({
+      const bLeaves = styleMode === 'shanshui';
+      const bPetals = Array.from({ length: bLeaves ? 10 : 8 }, () => ({
         key: ['petal1', 'petal2', 'petal3'][Math.floor(Math.random() * 3)],
-        x: rand(sw * 0.22, sw * 0.78),
-        y: rand(sh * 0.22, sh * 0.62),
-        vx: rand(-24, 18),
-        vy: rand(14, 34),
+        x: rand(sw * 0.18, sw * 0.82),
+        y: rand(sh * 0.18, sh * 0.66),
+        vx: rand(-22, 16),
+        vy: rand(12, 30),
         rot: rand(0, Math.PI * 2),
-        vRot: rand(-1.6, 1.6),
-        size: rand(14, 22),
-        op: rand(0.55, 0.9),
+        vRot: rand(-1.3, 1.3),
+        size: bLeaves ? rand(13, 21) : rand(14, 22),
+        op: rand(0.45, 0.82),
       }));
 
       const closeSplash = () => {
@@ -1649,36 +2380,65 @@
       };
       splash.addEventListener('click', closeSplash, { once: true });
 
+      const drawBootCrane = (secNow, x, y, drawW, alpha, phaseOffset, slopeAngle) => {
+        const imgUp = sprites.craneUp || sprites.birdUp;
+        const imgDown = sprites.craneDown || sprites.birdDown;
+        if (!imgUp || !imgDown || alpha <= 0.01) return;
+        const isCrane = Boolean(sprites.craneUp && sprites.craneDown);
+        const cycle = ((secNow * 1.15 + phaseOffset) % 1 + 1) % 1;
+        const isUp = cycle > 0.60;
+        const subT = isUp ? (cycle - 0.60) / 0.40 : cycle / 0.60;
+        const bodyLift = isUp ? Math.sin(subT * Math.PI) * 2.4 : -Math.sin(subT * Math.PI) * 2.8;
+        const wingFlexY = isUp ? 0.94 + Math.sin(subT * Math.PI) * 0.10 : 0.95 + Math.sin(subT * Math.PI) * 0.08;
+
+        sctx.save();
+        sctx.translate(x, y + bodyLift);
+        sctx.scale(-1, 1);
+        sctx.rotate(slopeAngle + (isUp ? -0.024 : 0.016));
+        sctx.scale(1, wingFlexY);
+        sctx.globalAlpha = alpha;
+        if (dark && isCrane) {
+          sctx.filter = 'brightness(1.22) contrast(0.95) drop-shadow(0 3px 10px rgba(0,0,0,0.45))';
+        }
+        const img = isUp ? imgUp : imgDown;
+        const anchorY = isCrane ? (isUp ? 0.808 : 0.380) : 0.5;
+        const drawH = drawW * (img.height / img.width);
+        sctx.drawImage(img, -drawW * 0.5, -drawH * anchorY, drawW, drawH);
+        sctx.restore();
+      };
+
       const step = now => {
         if (closed) return;
         const sec = (now - t0) / 1000;
-        if (sec >= 2.05) { closeSplash(); return; }
+        if (sec >= 2.25) { closeSplash(); return; }
         bootRaf = requestAnimationFrame(step);
         sctx.clearRect(0, 0, sw, sh);
 
-        // Bird sweeping gracefully from lower-left to upper-right across the title
-        const prog = clamp((sec - 0.15) / 1.45, 0, 1);
+        // Hero Song ink crane gliding from lower-left to upper-right across the title
+        const prog = clamp((sec - 0.10) / 1.70, 0, 1);
         const ease = prog < 0.5 ? 2 * prog * prog : 1 - Math.pow(-2 * prog + 2, 2) / 2;
-        const bx = sw * (0.14 + 0.74 * ease);
-        const by = sh * (0.62 - 0.28 * ease) - Math.sin(ease * Math.PI) * 58;
+        const bx = sw * (0.10 + 0.80 * ease);
+        const by = sh * (0.63 - 0.31 * ease) - Math.sin(ease * Math.PI) * 64;
 
         if (prog > 0 && prog < 0.98) {
-          trail.push({ x: bx - 22, y: by + 4 });
-          if (trail.length > 34) trail.shift();
-          if (Math.random() < 0.55 && dust.length < 44) {
-            dust.push({ x: bx - 20 + rand(-6, 6), y: by + rand(-6, 6), vx: rand(-16, -4), vy: rand(-6, 14), r: rand(1.0, 2.3), life: rand(0.45, 0.95), max: 0.95 });
+          trail.push({ x: bx - 34, y: by + 6 });
+          if (trail.length > 36) trail.shift();
+          if (Math.random() < 0.48 && dust.length < 40) {
+            dust.push({ x: bx - 32 + rand(-8, 8), y: by + rand(-6, 8), vx: rand(-16, -4), vy: rand(-6, 12), r: rand(1.0, 2.2), life: rand(0.45, 0.95), max: 0.95 });
           }
         }
 
-        // Draw golden ribbon trail
+        // Draw subtle celadon-gold ribbon trail
         if (trail.length >= 3) {
           sctx.save();
           sctx.lineCap = 'round';
           for (let i = 1; i < trail.length; i++) {
             const r = i / trail.length;
-            const alpha = r * r * (dark ? 0.56 : 0.44);
-            sctx.strokeStyle = dark ? `rgba(235, 206, 134, ${alpha.toFixed(3)})` : `rgba(208, 162, 76, ${alpha.toFixed(3)})`;
-            sctx.lineWidth = r * 4.2 + 0.6;
+            const alpha = r * r * (dark ? 0.44 : 0.34);
+            sctx.strokeStyle = bLeaves
+              ? (dark ? `rgba(176, 208, 196, ${alpha.toFixed(3)})` : `rgba(138, 162, 150, ${alpha.toFixed(3)})`)
+              : (dark ? `rgba(235, 206, 134, ${alpha.toFixed(3)})` : `rgba(208, 162, 76, ${alpha.toFixed(3)})`);
+            sctx.lineWidth = r * 3.8 + 0.6;
             sctx.beginPath();
             sctx.moveTo(trail[i - 1].x, trail[i - 1].y);
             sctx.lineTo(trail[i].x, trail[i].y);
@@ -1687,51 +2447,62 @@
           sctx.restore();
         }
 
-        // Gold dust
+        // Subtle gold/mist dust
         for (let i = dust.length - 1; i >= 0; i--) {
           const g = dust[i];
           g.life -= 0.016;
           if (g.life <= 0) { dust.splice(i, 1); continue; }
           g.x += g.vx * 0.016; g.y += g.vy * 0.016;
           sctx.save();
-          sctx.globalAlpha = (g.life / g.max) * (dark ? 0.8 : 0.62);
-          sctx.fillStyle = dark ? '#f2d998' : '#cca049';
+          sctx.globalAlpha = (g.life / g.max) * (dark ? 0.68 : 0.52);
+          sctx.fillStyle = dark ? '#e8d7a6' : '#bfa062';
           sctx.beginPath(); sctx.arc(g.x, g.y, g.r, 0, Math.PI * 2); sctx.fill();
           sctx.restore();
         }
 
-        // Drifting petals
+        // Drifting celadon bamboo leaves (shanshui) or peach petals (huaniao)
+        const envFade = clamp(sec / 0.4, 0, 1) * clamp((2.25 - sec) / 0.42, 0, 1);
         for (const p of bPetals) {
           p.x += p.vx * 0.016; p.y += p.vy * 0.016; p.rot += p.vRot * 0.016;
-          const img = sprites[p.key];
-          if (!img) continue;
-          const fade = clamp(sec / 0.4, 0, 1) * clamp((2.05 - sec) / 0.4, 0, 1);
-          sctx.save();
-          sctx.globalAlpha = p.op * fade;
-          sctx.translate(p.x, p.y); sctx.rotate(p.rot);
-          const ph = p.size * (img.height / img.width);
-          sctx.drawImage(img, -p.size * 0.5, -ph * 0.5, p.size, ph);
-          sctx.restore();
+          if (bLeaves) {
+            sctx.save();
+            sctx.globalAlpha = p.op * envFade * 0.85;
+            sctx.translate(p.x, p.y); sctx.rotate(p.rot);
+            const len = p.size * 1.15;
+            const wid = p.size * 0.24;
+            sctx.fillStyle = dark ? 'rgba(156, 188, 174, 0.78)' : 'rgba(104, 126, 114, 0.70)';
+            sctx.beginPath();
+            sctx.moveTo(-len * 0.5, 0);
+            sctx.quadraticCurveTo(0, -wid, len * 0.5, 0);
+            sctx.quadraticCurveTo(0, wid * 0.88, -len * 0.5, 0);
+            sctx.fill();
+            sctx.restore();
+          } else {
+            const img = sprites[p.key];
+            if (!img) continue;
+            sctx.save();
+            sctx.globalAlpha = p.op * envFade;
+            sctx.translate(p.x, p.y); sctx.rotate(p.rot);
+            const ph = p.size * (img.height / img.width);
+            sctx.drawImage(img, -p.size * 0.5, -ph * 0.5, p.size, ph);
+            sctx.restore();
+          }
         }
 
-        // Draw sweeping bird
-        const imgUp = sprites.birdUp;
-        const imgDown = sprites.birdDown;
-        if (imgUp && imgDown && prog > 0 && prog < 1) {
-          const blend = (Math.sin(sec * 13) + 1) * 0.5;
-          const bSize = 74;
-          const edgeAlpha = clamp(Math.min(prog / 0.12, (1 - prog) / 0.14), 0, 1);
-          sctx.save();
-          sctx.translate(bx, by);
-          sctx.scale(-1, 1);
-          sctx.rotate(-0.12);
-          const hUp = bSize * (imgUp.height / imgUp.width);
-          const hDown = bSize * (imgDown.height / imgDown.width);
-          sctx.globalAlpha = edgeAlpha * (1 - blend);
-          sctx.drawImage(imgDown, -bSize * 0.5, -hDown * 0.5, bSize, hDown);
-          sctx.globalAlpha = edgeAlpha * blend;
-          sctx.drawImage(imgUp, -bSize * 0.5, -hUp * 0.5, bSize, hUp);
-          sctx.restore();
+        // Distant companion crane (trailing slightly behind & higher for Song scroll depth)
+        const prog2 = clamp((sec - 0.28) / 1.72, 0, 1);
+        if (prog2 > 0 && prog2 < 1) {
+          const ease2 = prog2 < 0.5 ? 2 * prog2 * prog2 : 1 - Math.pow(-2 * prog2 + 2, 2) / 2;
+          const bx2 = sw * (0.08 + 0.76 * ease2);
+          const by2 = sh * (0.50 - 0.26 * ease2) - Math.sin(ease2 * Math.PI) * 44;
+          const alpha2 = clamp(Math.min(prog2 / 0.14, (1 - prog2) / 0.16), 0, 1) * 0.44;
+          drawBootCrane(sec, bx2, by2, 62, alpha2, 0.48, -0.08);
+        }
+
+        // Foreground hero crane
+        if (prog > 0 && prog < 1) {
+          const edgeAlpha = clamp(Math.min(prog / 0.12, (1 - prog) / 0.15), 0, 1) * 0.94;
+          drawBootCrane(sec, bx, by, 116, edgeAlpha, 0.08, -0.10);
         }
       };
       bootRaf = requestAnimationFrame(step);
@@ -1863,7 +2634,7 @@
           /* Smart avoidance when confirmation/question card pops up above composer */
           :host(.is-blocked) .branch-clip,
           :host(.is-blocked) .pavilion,
-          :host(.is-blocked) .perched-bird { opacity: 0 !important; transform: translateY(-6px); }
+          :host(.is-blocked) .perched-bird { opacity: 0 !important; pointer-events: none !important; transform: translateY(-6px); }
 
           .branch-clip {
             position: absolute; left: 0; bottom: 100%;

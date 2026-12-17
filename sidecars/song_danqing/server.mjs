@@ -263,7 +263,10 @@ export function startSongBloomInjector({
 } = {}) {
   const sockets = new Map();
   const composerOrigin = createComposerOriginResolver(productRoots);
-  const bundle = buildRuntimeBundle(owner);
+  const effectPath = join(pluginRoot, 'src', 'song-danqing.js');
+  let bundleMtime = 0;
+  try { bundleMtime = statSync(effectPath).mtimeMs; } catch {}
+  let bundle = buildRuntimeBundle(owner);
   let cachedPages = [];
   let lastListAt = 0;
   let lastError = '';
@@ -457,6 +460,13 @@ export function startSongBloomInjector({
     }
     busy = true;
     try {
+      try {
+        const mt = statSync(effectPath).mtimeMs;
+        if (mt && mt !== bundleMtime) {
+          bundleMtime = mt;
+          bundle = buildRuntimeBundle(owner);
+        }
+      } catch {}
       const pages = await listPages();
       for (const target of pages) {
         if (stopped) break;
